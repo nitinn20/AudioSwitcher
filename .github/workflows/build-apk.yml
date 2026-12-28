@@ -19,39 +19,45 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Configure Android SDK
+      - name: Configure Android SDK (v3)
         run: |
+          echo "Running Configure Android SDK v3"
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          mkdir -p "$SDK_ROOT"
+          echo "Using SDK_ROOT=$SDK_ROOT"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
 
           SDKMANAGER="$(find "$SDK_ROOT" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n1 || true)"
+          echo "Found sdkmanager: ${SDKMANAGER:-none}"
+
           if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager not found; installing command-line tools..."
-            mkdir -p "$SDK_ROOT/cmdline-tools"
+            echo "Installing Android command-line tools..."
+            LOCAL_SDK="$HOME/android-sdk"
+            mkdir -p "$LOCAL_SDK/cmdline-tools"
             curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdline-tools.zip
-            rm -rf /tmp/cmdline-tools-extract "$SDK_ROOT/cmdline-tools/latest"
+            rm -rf /tmp/cmdline-tools-extract "$LOCAL_SDK/cmdline-tools/latest"
             unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-extract
-            mv /tmp/cmdline-tools-extract/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
-            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-            chmod +x "$SDKMANAGER"
+            mv /tmp/cmdline-tools-extract/cmdline-tools "$LOCAL_SDK/cmdline-tools/latest"
+            SDK_ROOT="$LOCAL_SDK"
+            SDKMANAGER="$LOCAL_SDK/cmdline-tools/latest/bin/sdkmanager"
+            echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           fi
 
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
 
-          if [ -w "$SDK_ROOT" ]; then
+          if [ -w "$SDK_ROOT" ] && [ -w "$SDK_ROOT/licenses" ]; then
             yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
             "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;36.0.0" || true
             "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37" \
               || "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37.0" \
               || true
           else
-            yes | sudo -E "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
-            sudo -E "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;36.0.0" || true
-            sudo -E "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37" \
-              || sudo -E "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37.0" \
+            yes | sudo --preserve-env=JAVA_HOME,ANDROID_HOME,ANDROID_SDK_ROOT "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+            sudo --preserve-env=JAVA_HOME,ANDROID_HOME,ANDROID_SDK_ROOT "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;36.0.0" || true
+            sudo --preserve-env=JAVA_HOME,ANDROID_HOME,ANDROID_SDK_ROOT "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37" \
+              || sudo --preserve-env=JAVA_HOME,ANDROID_HOME,ANDROID_SDK_ROOT "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37.0" \
               || true
           fi
 
