@@ -35,17 +35,25 @@ jobs:
             unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-extract
             mv /tmp/cmdline-tools-extract/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
             SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            chmod +x "$SDKMANAGER"
           fi
 
-          chmod +x "$SDKMANAGER"
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
 
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;36.0.0" || true
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37" \
-            || "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37.0" \
-            || true
+          if [ -w "$SDK_ROOT" ]; then
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;36.0.0" || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37" \
+              || "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37.0" \
+              || true
+          else
+            yes | sudo -E "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+            sudo -E "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;36.0.0" || true
+            sudo -E "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37" \
+              || sudo -E "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37.0" \
+              || true
+          fi
 
       - name: Prepare debug keystore
         run: |
