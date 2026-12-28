@@ -1,6 +1,6 @@
 {
-  "name": "RouteAudio",
-  "description": "Lightweight audio output switcher between the phone's built-in speaker and connected Bluetooth audio devices without disconnecting Bluetooth.",
+  "name": "Sona",
+  "description": "Elegant audio output switcher between your phone speaker and connected Bluetooth devices without disconnecting Bluetooth.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

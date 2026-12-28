@@ -18,7 +18,7 @@ import com.example.R
 
 /**
  * Lightweight foreground service with a persistent notification that prevents Android 14/15/16
- * from killing the active audio routing override in the background.
+ * and OxygenOS from killing the active speaker override and silent keep-alive AudioTrack.
  */
 class AudioRouteService : Service() {
 
@@ -35,16 +35,44 @@ class AudioRouteService : Service() {
             ACTION_STOP -> {
                 AudioRoutePreferences.setKeepAliveEnabled(this, false)
                 routeManager.setServiceRunningFlag(false)
+                if (AudioRoutePreferences.getSelectedRoute(this) == AudioRoute.SPEAKER) {
+                    routeManager.resetToDefault()
+                }
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
 
-            ACTION_ROUTE_SPEAKER -> routeManager.routeToSpeaker()
-            ACTION_ROUTE_BLUETOOTH -> routeManager.routeToBluetooth()
-            ACTION_TOGGLE -> routeManager.toggleRoute()
+            ACTION_ROUTE_SPEAKER -> {
+                if (startAsForeground()) {
+                    routeManager.setServiceRunningFlag(true)
+                }
+                routeManager.routeToSpeaker(autoStartService = false)
+                updateNotification()
+                return START_STICKY
+            }
+
+            ACTION_ROUTE_BLUETOOTH -> {
+                routeManager.routeToBluetooth()
+                updateNotification()
+                return START_STICKY
+            }
+
+            ACTION_TOGGLE -> {
+                if (AudioRoutePreferences.getSelectedRoute(this) != AudioRoute.SPEAKER) {
+                    if (startAsForeground()) {
+                        routeManager.setServiceRunningFlag(true)
+                    }
+                    routeManager.routeToSpeaker(autoStartService = false)
+                } else {
+                    routeManager.routeToBluetooth()
+                }
+                updateNotification()
+                return START_STICKY
+            }
+
             ACTION_REFRESH_NOTIFICATION -> {
-                // Just rebuild notification below
+                // Rebuild notification below
             }
 
             ACTION_START, null -> {
@@ -55,6 +83,7 @@ class AudioRouteService : Service() {
                 }
                 routeManager.setServiceRunningFlag(true)
                 routeManager.reapplySavedRoute()
+                updateNotification()
                 return START_STICKY
             }
         }
@@ -84,18 +113,34 @@ class AudioRouteService : Service() {
         val notification = buildNotification()
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-                )
+                val fgsType = if (AudioRouteManager.hasBluetoothConnectPermission(this)) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                }
+                startForeground(NOTIFICATION_ID, notification, fgsType)
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
             true
         } catch (se: SecurityException) {
-            Log.w(TAG, "Missing permission to start connectedDevice foreground service", se)
-            false
+            Log.w(TAG, "Missing permission for combined FGS type; retrying mediaPlayback", se)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    )
+                    true
+                } else {
+                    false
+                }
+            } catch (e2: Exception) {
+                Log.w(TAG, "Unable to start mediaPlayback foreground service", e2)
+                false
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Unable to start foreground service", e)
             false
@@ -103,8 +148,12 @@ class AudioRouteService : Service() {
     }
 
     private fun updateNotification() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, buildNotification())
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIFICATION_ID, buildNotification())
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to update notification", e)
+        }
     }
 
     private fun buildNotification(): Notification {
@@ -118,10 +167,10 @@ class AudioRouteService : Service() {
         }
 
         val btName = state.connectedBluetoothDevice?.name
-        val subtitle = if (!btName.isNullOrBlank()) {
-            "$btName • Bluetooth stays connected"
-        } else {
-            getString(R.string.notification_text_keep_alive)
+        val subtitle = when {
+            isSpeaker && state.isSpeakerGuardActive -> "Locked on speaker • Bluetooth stays paired"
+            !btName.isNullOrBlank() -> "$btName • Bluetooth stays connected"
+            else -> getString(R.string.notification_text_keep_alive)
         }
 
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
@@ -196,10 +245,15 @@ class AudioRouteService : Service() {
         private const val REQ_TOGGLE_ROUTE = 101
         private const val REQ_STOP_SERVICE = 102
 
-        fun start(context: Context): Boolean {
-            if (!AudioRouteManager.hasBluetoothConnectPermission(context)) {
-                return false
+        fun ensureStartedForSpeaker(context: Context): Boolean {
+            if (AudioRoutePreferences.isServiceRunning(context)) {
+                refreshNotification(context)
+                return true
             }
+            return start(context)
+        }
+
+        fun start(context: Context): Boolean {
             AudioRoutePreferences.setKeepAliveEnabled(context, true)
             val intent = Intent(context, AudioRouteService::class.java).apply {
                 action = ACTION_START

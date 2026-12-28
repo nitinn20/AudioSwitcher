@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">RouteAudio</string>
+    <string name="app_name">Sona</string>
     <string name="widget_description">One-tap toggle between Phone Speaker and Bluetooth audio output</string>
     <string name="widget_label_speaker">Speaker</string>
     <string name="widget_label_bluetooth">Bluetooth</string>
@@ -13,8 +13,8 @@
     <string name="notification_action_to_bt">Bluetooth</string>
     <string name="notification_action_to_speaker">Speaker</string>
     <string name="notification_action_stop">Stop</string>
-    <string name="screen_title">RouteAudio</string>
-    <string name="screen_subtitle">Output Switcher</string>
+    <string name="screen_title">Sona</string>
+    <string name="screen_subtitle">Audio Switch</string>
     <string name="bluetooth_card_label">BLUETOOTH DEVICE</string>
     <string name="no_bluetooth_connected">No Bluetooth connected</string>
     <string name="bluetooth_connected_status">Connected • Kept alive</string>
@@ -27,7 +27,7 @@
     <string name="status_routing_speaker">Routing to built-in speaker</string>
     <string name="status_routing_bluetooth">Routing to Bluetooth audio</string>
     <string name="status_routing_default">System default output</string>
-    <string name="status_badge_override">OVERRIDE ON</string>
+    <string name="status_badge_override">SPEAKER LOCKED</string>
     <string name="status_badge_auto">AUTO</string>
     <string name="btn_speaker_subtitle">Built-in loudspeaker</string>
     <string name="btn_bluetooth_subtitle_default">Connected headset or car</string>
@@ -37,7 +37,7 @@
     <string name="service_status_active">Running</string>
     <string name="service_status_inactive">Off</string>
     <string name="widget_tip_title">HOME SCREEN WIDGET</string>
-    <string name="widget_tip_desc">Add the compact 2×1 RouteAudio widget to toggle outputs with a single tap.</string>
+    <string name="widget_tip_desc">Add the compact 2×1 Sona widget to toggle outputs with a single tap.</string>
     <string name="action_pin_widget">Add Widget</string>
     <string name="action_grant_permission">Grant Permission</string>
     <string name="action_refresh">Refresh</string>
@@ -51,13 +51,13 @@
     <string name="cd_keep_alive_icon">Background keep-alive service icon</string>
     <string name="cd_widget_icon">Home screen widget icon</string>
     <string name="widget_pinned_toast">Widget added or confirm on your home screen</string>
-    <string name="widget_pin_unsupported">Long-press your home screen to add the RouteAudio widget</string>
+    <string name="widget_pin_unsupported">Long-press your home screen to add the Sona widget</string>
     <string name="service_permission_error">Bluetooth permission is required to run keep-alive service</string>
     <string name="audio_route_mode_label">MODE</string>
     <string name="audio_route_api_comm">Communication API</string>
     <string name="audio_route_api_legacy">Legacy SCO API</string>
-    <string name="audio_note_media">Keeps Bluetooth paired while overriding active communication and loudspeaker routing.</string>
-    <string name="tile_default_label">Audio Route</string>
+    <string name="audio_note_media">Bluetooth stays paired while Sona holds the speaker override. For best results on OnePlus / OxygenOS, set Sona battery to Unrestricted.</string>
+    <string name="tile_default_label">Sona</string>
     <string name="tile_label_speaker">Speaker</string>
     <string name="tile_label_bluetooth">Bluetooth</string>
     <string name="tile_subtitle_speaker">Built-in active</string>
@@ -65,11 +65,11 @@
     <string name="tile_cd_speaker">Audio on phone speaker. Tap to switch to Bluetooth.</string>
     <string name="tile_cd_bluetooth">Audio on Bluetooth. Tap to switch to phone speaker.</string>
     <string name="tile_card_title">CONTROL PANEL TILE</string>
-    <string name="tile_card_desc">Add RouteAudio directly to your Quick Settings / Control Center shade. Long-press the tile anytime to open this app.</string>
+    <string name="tile_card_desc">Add Sona directly to your Quick Settings / Control Center shade. Long-press the tile anytime to open the app.</string>
     <string name="action_add_tile">Add Tile</string>
     <string name="cd_tile_icon">Control panel quick tile icon</string>
     <string name="tile_added_toast">Control panel tile added</string>
     <string name="tile_already_added_toast">Tile is already in your control panel</string>
     <string name="tile_not_added_toast">Tile was not added</string>
-    <string name="tile_manual_hint">Swipe down Control Center, tap Edit, and drag "Audio Route" into your tiles</string>
+    <string name="tile_manual_hint">Swipe down Control Center, tap Edit, and drag "Sona" into your tiles</string>
 </resources>

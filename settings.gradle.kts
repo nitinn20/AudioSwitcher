@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "RouteAudio"
+rootProject.name = "Sona"
 
 include(":app")

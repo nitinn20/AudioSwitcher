@@ -3,12 +3,16 @@ package com.example.audio
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.tile.AudioRouteTileService
@@ -22,9 +26,13 @@ import java.util.concurrent.Executor
 /**
  * Core audio routing controller using Android AudioManager.
  *
- * Uses [AudioManager.setCommunicationDevice] on Android 12+ (API 31+) with clean
- * fallback to legacy `setSpeakerphoneOn` / `startBluetoothSco` on Android 11 and below.
- * Never disconnects the paired Bluetooth audio profile.
+ * Keeps the built-in speaker override locked even when Bluetooth stays connected by:
+ * 1. Auto-starting the foreground keep-alive service when switching to Phone Speaker.
+ * 2. Running a zero-volume, zero-focus static communication [AudioTrack] (`USAGE_VOICE_COMMUNICATION`)
+ *    so Android 14/15/16 (and OxygenOS) won't drop `MODE_IN_COMMUNICATION` / `setCommunicationDevice`
+ *    after ~2 seconds as an "idle" override, without pausing media apps like Spotify or YouTube.
+ * 3. Re-asserting the speaker route with debounced guards whenever [OnCommunicationDeviceChangedListener]
+ *    or the verification watchdog detects the OS snapping back to Bluetooth.
  */
 class AudioRouteManager private constructor(private val appContext: Context) {
 
@@ -45,9 +53,42 @@ class AudioRouteManager private constructor(private val appContext: Context) {
     val state: StateFlow<AudioRoutingState> = _state.asStateFlow()
 
     private var callbacksRegistered = false
+    private var silentKeepAliveTrack: AudioTrack? = null
+    private var lastReassertElapsedMs = 0L
+    private var reassertScheduled = false
+
+    private val guardCheckRunnable = object : Runnable {
+        override fun run() {
+            val saved = AudioRoutePreferences.getSelectedRoute(appContext)
+            if (saved != AudioRoute.SPEAKER) return
+
+            if (!isCurrentlyRoutedToSpeaker()) {
+                Log.d(TAG, "Watchdog detected snap-back from speaker; re-applying override")
+                applySpeakerRouteHardware(fromWatchdog = true)
+            } else {
+                // Ensure silent keep-alive track is still playing
+                ensureSilentKeepAliveTrack(findSpeakerDevice())
+            }
+            refreshState(explicitRoute = AudioRoute.SPEAKER)
+            mainHandler.postDelayed(this, WATCHDOG_INTERVAL_MS)
+        }
+    }
+
+    private val delayedAssertRunnable = Runnable {
+        reassertScheduled = false
+        if (AudioRoutePreferences.getSelectedRoute(appContext) == AudioRoute.SPEAKER) {
+            if (!isCurrentlyRoutedToSpeaker()) {
+                applySpeakerRouteHardware(fromWatchdog = true)
+            }
+            refreshState(explicitRoute = AudioRoute.SPEAKER)
+        }
+    }
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            if (AudioRoutePreferences.getSelectedRoute(appContext) == AudioRoute.SPEAKER) {
+                scheduleDebouncedReassert(300L)
+            }
             refreshState()
         }
 
@@ -57,7 +98,18 @@ class AudioRouteManager private constructor(private val appContext: Context) {
     }
 
     private val commDeviceListener: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        AudioManager.OnCommunicationDeviceChangedListener {
+        AudioManager.OnCommunicationDeviceChangedListener { device ->
+            val saved = AudioRoutePreferences.getSelectedRoute(appContext)
+            if (saved == AudioRoute.SPEAKER &&
+                device != null &&
+                device.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            ) {
+                Log.d(TAG, "OS changed communication device to ${device.type}; defending speaker route")
+                scheduleDebouncedReassert(REASSERT_DEBOUNCE_MS)
+            } else if (saved == AudioRoute.SPEAKER && device == null) {
+                Log.d(TAG, "OS cleared communication device; defending speaker route")
+                scheduleDebouncedReassert(REASSERT_DEBOUNCE_MS)
+            }
             refreshState()
         }
     } else {
@@ -66,6 +118,9 @@ class AudioRouteManager private constructor(private val appContext: Context) {
 
     init {
         registerCallbacks()
+        if (AudioRoutePreferences.getSelectedRoute(appContext) == AudioRoute.SPEAKER) {
+            startSpeakerGuard()
+        }
         refreshState()
     }
 
@@ -103,34 +158,91 @@ class AudioRouteManager private constructor(private val appContext: Context) {
     }
 
     /**
-     * Routes audio output to the phone's built-in loudspeaker without disconnecting Bluetooth.
+     * Routes audio output to the phone's built-in loudspeaker without disconnecting Bluetooth,
+     * and engages the keep-alive guard + foreground service so OxygenOS/Android 14–16 does not
+     * revert the route back to Bluetooth after 2 seconds.
      */
-    fun routeToSpeaker(): AudioRoutingState {
+    fun routeToSpeaker(autoStartService: Boolean = true): AudioRoutingState {
         AudioRoutePreferences.setSelectedRoute(appContext, AudioRoute.SPEAKER)
+
+        val message = applySpeakerRouteHardware(fromWatchdog = false)
+        startSpeakerGuard()
+
+        if (autoStartService) {
+            AudioRouteService.ensureStartedForSpeaker(appContext)
+        }
+
+        // Extra early verification ticks to defeat Bluetooth/OxygenOS 2-second snap-back races
+        mainHandler.postDelayed({ verifySpeakerStillActive() }, 700L)
+        mainHandler.postDelayed({ verifySpeakerStillActive() }, 1800L)
+        mainHandler.postDelayed({ verifySpeakerStillActive() }, 3200L)
+
+        val updated = refreshState(explicitRoute = AudioRoute.SPEAKER, message = message)
+        notifyWidgetsAndService()
+        return updated
+    }
+
+    private fun verifySpeakerStillActive() {
+        if (AudioRoutePreferences.getSelectedRoute(appContext) != AudioRoute.SPEAKER) return
+        if (!isCurrentlyRoutedToSpeaker()) {
+            Log.d(TAG, "Post-switch check detected revert to BT; re-locking speaker")
+            applySpeakerRouteHardware(fromWatchdog = true)
+            refreshState(explicitRoute = AudioRoute.SPEAKER)
+            notifyWidgetsAndService()
+        }
+    }
+
+    private fun scheduleDebouncedReassert(delayMs: Long) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastReassertElapsedMs < MIN_REASSERT_COOLDOWN_MS) {
+            if (!reassertScheduled) {
+                reassertScheduled = true
+                mainHandler.postDelayed(delayedAssertRunnable, MIN_REASSERT_COOLDOWN_MS)
+            }
+            return
+        }
+        if (reassertScheduled) {
+            mainHandler.removeCallbacks(delayedAssertRunnable)
+        }
+        reassertScheduled = true
+        mainHandler.postDelayed(delayedAssertRunnable, delayMs)
+    }
+
+    private fun applySpeakerRouteHardware(fromWatchdog: Boolean): String? {
+        lastReassertElapsedMs = SystemClock.elapsedRealtime()
         var message: String? = null
 
         try {
-            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            if (audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) {
+                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            }
+
+            val speaker = findSpeakerDevice()
+            ensureSilentKeepAliveTrack(speaker)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val speaker = audioManager.availableCommunicationDevices.firstOrNull {
-                    it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                }
                 if (speaker != null) {
-                    val ok = audioManager.setCommunicationDevice(speaker)
-                    if (!ok) {
-                        audioManager.clearCommunicationDevice()
-                        val retryOk = audioManager.setCommunicationDevice(speaker)
-                        if (!retryOk) {
-                            @Suppress("DEPRECATION")
-                            audioManager.isSpeakerphoneOn = true
-                            message = "Fallback loudspeaker override applied"
+                    val currentComm = runCatching { audioManager.communicationDevice }.getOrNull()
+                    if (currentComm?.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                        val ok = audioManager.setCommunicationDevice(speaker)
+                        if (!ok) {
+                            audioManager.clearCommunicationDevice()
+                            val retryOk = audioManager.setCommunicationDevice(speaker)
+                            if (!retryOk) {
+                                @Suppress("DEPRECATION")
+                                audioManager.isSpeakerphoneOn = true
+                                if (!fromWatchdog) {
+                                    message = "Fallback loudspeaker override applied"
+                                }
+                            }
                         }
                     }
                 } else {
                     @Suppress("DEPRECATION")
                     audioManager.isSpeakerphoneOn = true
-                    message = "Built-in speaker selected via fallback"
+                    if (!fromWatchdog) {
+                        message = "Built-in speaker selected via fallback"
+                    }
                 }
             } else {
                 @Suppress("DEPRECATION")
@@ -142,22 +254,24 @@ class AudioRouteManager private constructor(private val appContext: Context) {
             }
         } catch (se: SecurityException) {
             Log.w(TAG, "SecurityException while routing to speaker", se)
-            message = "Grant audio or Bluetooth permissions to override routing"
+            message = "Grant Nearby Devices permission to hold speaker override"
         } catch (e: Exception) {
             Log.e(TAG, "Error routing to speaker", e)
-            message = "Unable to switch to phone speaker"
+            if (!fromWatchdog) {
+                message = "Unable to switch to phone speaker"
+            }
         }
 
-        val updated = refreshState(explicitRoute = AudioRoute.SPEAKER, message = message)
-        notifyWidgetsAndService()
-        return updated
+        return message
     }
 
     /**
-     * Routes audio output back to connected Bluetooth device(s) if present.
+     * Routes audio output back to connected Bluetooth device(s) and releases the speaker guard.
      */
     fun routeToBluetooth(): AudioRoutingState {
         AudioRoutePreferences.setSelectedRoute(appContext, AudioRoute.BLUETOOTH)
+        stopSpeakerGuard()
+
         var message: String? = null
 
         try {
@@ -166,16 +280,13 @@ class AudioRouteManager private constructor(private val appContext: Context) {
                 val btCommDevice = findPreferredBluetoothCommDevice(commDevices)
 
                 if (btCommDevice != null) {
-                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-                    val ok = audioManager.setCommunicationDevice(btCommDevice)
-                    if (!ok) {
-                        audioManager.clearCommunicationDevice()
-                        audioManager.mode = AudioManager.MODE_NORMAL
-                        message = "Returned to system Bluetooth route"
+                    audioManager.clearCommunicationDevice()
+                    audioManager.mode = AudioManager.MODE_NORMAL
+                    if (findConnectedBluetoothOutputs().isEmpty()) {
+                        message = "No Bluetooth audio device connected"
                     }
                 } else {
-                    // A2DP-only Bluetooth headsets do not appear in communication devices;
-                    // clearing the speaker override restores normal A2DP media routing immediately.
+                    // Clearing the communication override immediately returns both calls and A2DP media to Bluetooth.
                     audioManager.clearCommunicationDevice()
                     audioManager.mode = AudioManager.MODE_NORMAL
                     if (findConnectedBluetoothOutputs().isEmpty()) {
@@ -185,20 +296,11 @@ class AudioRouteManager private constructor(private val appContext: Context) {
             } else {
                 @Suppress("DEPRECATION")
                 audioManager.isSpeakerphoneOn = false
-                val hasScoHeadset = findConnectedBluetoothOutputs().any { it.isCommunicationCapable }
-                if (hasScoHeadset && hasBluetoothConnectPermission(appContext)) {
-                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-                    @Suppress("DEPRECATION")
-                    audioManager.startBluetoothSco()
-                    @Suppress("DEPRECATION")
-                    audioManager.isBluetoothScoOn = true
-                } else {
-                    @Suppress("DEPRECATION")
-                    audioManager.stopBluetoothSco()
-                    @Suppress("DEPRECATION")
-                    audioManager.isBluetoothScoOn = false
-                    audioManager.mode = AudioManager.MODE_NORMAL
-                }
+                @Suppress("DEPRECATION")
+                audioManager.stopBluetoothSco()
+                @Suppress("DEPRECATION")
+                audioManager.isBluetoothScoOn = false
+                audioManager.mode = AudioManager.MODE_NORMAL
             }
         } catch (se: SecurityException) {
             Log.w(TAG, "SecurityException while routing to Bluetooth", se)
@@ -214,10 +316,13 @@ class AudioRouteManager private constructor(private val appContext: Context) {
     }
 
     /**
-     * Clears any communication device override and returns audio to Android's default behavior.
+     * Clears any communication device override, releases the silent keep-alive track,
+     * and returns audio to Android's default behavior.
      */
     fun resetToDefault(): AudioRoutingState {
         AudioRoutePreferences.setSelectedRoute(appContext, AudioRoute.DEFAULT)
+        stopSpeakerGuard()
+
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 audioManager.clearCommunicationDevice()
@@ -257,15 +362,147 @@ class AudioRouteManager private constructor(private val appContext: Context) {
      */
     fun reapplySavedRoute() {
         when (AudioRoutePreferences.getSelectedRoute(appContext)) {
-            AudioRoute.SPEAKER -> routeToSpeaker()
-            AudioRoute.BLUETOOTH -> routeToBluetooth()
-            AudioRoute.DEFAULT -> refreshState()
+            AudioRoute.SPEAKER -> {
+                applySpeakerRouteHardware(fromWatchdog = true)
+                startSpeakerGuard()
+                refreshState(explicitRoute = AudioRoute.SPEAKER)
+            }
+            AudioRoute.BLUETOOTH -> {
+                stopSpeakerGuard()
+                refreshState(explicitRoute = AudioRoute.BLUETOOTH)
+            }
+            AudioRoute.DEFAULT -> {
+                stopSpeakerGuard()
+                refreshState()
+            }
         }
     }
 
     fun setServiceRunningFlag(running: Boolean) {
         AudioRoutePreferences.setServiceRunning(appContext, running)
         _state.update { it.copy(isKeepAliveServiceRunning = running) }
+    }
+
+    private fun startSpeakerGuard() {
+        mainHandler.removeCallbacks(guardCheckRunnable)
+        mainHandler.postDelayed(guardCheckRunnable, WATCHDOG_INTERVAL_MS)
+    }
+
+    private fun stopSpeakerGuard() {
+        mainHandler.removeCallbacks(guardCheckRunnable)
+        mainHandler.removeCallbacks(delayedAssertRunnable)
+        reassertScheduled = false
+        releaseSilentKeepAliveTrack()
+    }
+
+    /**
+     * Creates and loops a tiny silent (all-zero PCM) static [AudioTrack] tagged with
+     * [AudioAttributes.USAGE_VOICE_COMMUNICATION].
+     *
+     * Because it does NOT request AudioFocus, media apps (YouTube, Spotify, etc.) keep playing
+     * uninterrupted while Android's AudioDeviceBroker recognizes Sona as an active communication
+     * owner and stops automatically snapping the route back to Bluetooth after 2 seconds.
+     */
+    private fun ensureSilentKeepAliveTrack(speakerDevice: AudioDeviceInfo?) {
+        try {
+            val existing = silentKeepAliveTrack
+            if (existing != null && existing.state == AudioTrack.STATE_INITIALIZED) {
+                if (speakerDevice != null) {
+                    existing.setPreferredDevice(speakerDevice)
+                }
+                if (existing.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    existing.play()
+                }
+                return
+            }
+
+            releaseSilentKeepAliveTrack()
+
+            val sampleRate = 16000
+            val sampleCount = sampleRate // 1 second of silence looped statically
+            val pcmSilence = ShortArray(sampleCount)
+            val byteSize = pcmSilence.size * 2
+
+            val attributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+
+            val format = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build()
+
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(attributes)
+                .setAudioFormat(format)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .setBufferSizeInBytes(byteSize)
+                .build()
+
+            if (track.state == AudioTrack.STATE_INITIALIZED) {
+                track.write(pcmSilence, 0, pcmSilence.size)
+                track.setLoopPoints(0, sampleCount, -1)
+                track.setVolume(0f)
+                if (speakerDevice != null) {
+                    track.setPreferredDevice(speakerDevice)
+                }
+                track.play()
+                silentKeepAliveTrack = track
+                Log.d(TAG, "Silent communication keep-alive AudioTrack started")
+            } else {
+                track.release()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not start silent keep-alive AudioTrack", e)
+        }
+    }
+
+    private fun releaseSilentKeepAliveTrack() {
+        val track = silentKeepAliveTrack ?: return
+        silentKeepAliveTrack = null
+        try {
+            if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                track.pause()
+                track.flush()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error stopping silent AudioTrack", e)
+        } finally {
+            try {
+                track.release()
+            } catch (e: Exception) {
+                Log.w(TAG, "Error releasing silent AudioTrack", e)
+            }
+        }
+    }
+
+    private fun findSpeakerDevice(): AudioDeviceInfo? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                audioManager.availableCommunicationDevices.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                }
+            }.getOrNull()
+        } else {
+            runCatching {
+                audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                }
+            }.getOrNull()
+        }
+    }
+
+    private fun isCurrentlyRoutedToSpeaker(): Boolean {
+        val inCommMode = audioManager.mode == AudioManager.MODE_IN_COMMUNICATION
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val commType = runCatching { audioManager.communicationDevice?.type }.getOrNull()
+            inCommMode && commType == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        } else {
+            @Suppress("DEPRECATION")
+            inCommMode && audioManager.isSpeakerphoneOn
+        }
     }
 
     fun refreshState(
@@ -287,6 +524,9 @@ class AudioRouteManager private constructor(private val appContext: Context) {
         val savedRoute = explicitRoute ?: AudioRoutePreferences.getSelectedRoute(appContext)
         val resolvedRoute = resolveActiveRoute(savedRoute, currentCommDevice, primaryBt != null)
         val activeSystemName = resolveSystemDeviceLabel(currentCommDevice, primaryBt, resolvedRoute)
+        val speakerVerified = isCurrentlyRoutedToSpeaker()
+        val guardActive = savedRoute == AudioRoute.SPEAKER &&
+            silentKeepAliveTrack?.playState == AudioTrack.PLAYSTATE_PLAYING
 
         val newState = AudioRoutingState(
             activeRoute = resolvedRoute,
@@ -295,6 +535,8 @@ class AudioRouteManager private constructor(private val appContext: Context) {
             allBluetoothDevices = btDevices,
             activeSystemDeviceName = activeSystemName,
             isKeepAliveServiceRunning = AudioRoutePreferences.isServiceRunning(appContext),
+            isSpeakerGuardActive = guardActive,
+            isSpeakerRouteVerified = speakerVerified,
             hasBluetoothPermission = hasBtPerm,
             hasNotificationPermission = hasNotifPerm,
             usingModernCommApi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
@@ -445,6 +687,9 @@ class AudioRouteManager private constructor(private val appContext: Context) {
 
     companion object {
         private const val TAG = "AudioRouteManager"
+        private const val WATCHDOG_INTERVAL_MS = 2500L
+        private const val REASSERT_DEBOUNCE_MS = 220L
+        private const val MIN_REASSERT_COOLDOWN_MS = 750L
 
         @Volatile
         private var instance: AudioRouteManager? = null

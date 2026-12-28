@@ -120,10 +120,12 @@ fun ActiveOutputHeroCard(
     }
 
     val isOverride = state.requestedRoute != AudioRoute.DEFAULT
-    val badgeText = if (isOverride) {
-        stringResource(R.string.status_badge_override)
-    } else {
-        stringResource(R.string.status_badge_auto)
+    val badgeText = when {
+        state.isSpeakerActive && state.isSpeakerRouteVerified && state.isSpeakerGuardActive ->
+            stringResource(R.string.status_badge_override)
+        state.isSpeakerActive -> "GUARDING"
+        state.isBluetoothActive -> "BT ACTIVE"
+        else -> stringResource(R.string.status_badge_auto)
     }
 
     val apiLabel = if (state.usingModernCommApi) {

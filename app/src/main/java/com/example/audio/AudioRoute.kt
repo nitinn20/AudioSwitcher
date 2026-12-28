@@ -29,6 +29,8 @@ data class AudioRoutingState(
     val allBluetoothDevices: List<BluetoothAudioDevice> = emptyList(),
     val activeSystemDeviceName: String = "",
     val isKeepAliveServiceRunning: Boolean = false,
+    val isSpeakerGuardActive: Boolean = false,
+    val isSpeakerRouteVerified: Boolean = false,
     val hasBluetoothPermission: Boolean = false,
     val hasNotificationPermission: Boolean = true,
     val usingModernCommApi: Boolean = true,
